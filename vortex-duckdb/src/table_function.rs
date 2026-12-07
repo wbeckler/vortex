@@ -355,6 +355,12 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         "table function scan input"
     );
 
+    crate::_investigation::FILTERS.lock().push(
+        filter
+            .filter
+            .as_ref()
+            .map_or_else(|| "true".to_string(), |f| f.to_string()),
+    );
     let projection = optimize_and_bind(projection, &bind_data.dtype)?;
     let scan_v2 = crate::scan_v2();
     // For projections without input fields, the layout probe starts zone reads before V2
