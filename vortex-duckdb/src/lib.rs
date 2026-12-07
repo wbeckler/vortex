@@ -52,6 +52,32 @@ pub mod _benchmarking {
     pub use crate::exporter::ConversionCache;
 }
 
+/// Investigation-only instrumentation (PR #12827 review): scan usage and the pushed filters.
+#[doc(hidden)]
+pub mod _investigation {
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+    use vortex::layout::scan::metrics::ScanUsage;
+    use vortex::layout::scan::metrics::ScanUsageSnapshot;
+
+    /// Segment reads and split counts of every scan in the process.
+    pub static USAGE: LazyLock<Arc<ScanUsage>> = LazyLock::new(|| Arc::new(ScanUsage::default()));
+    /// The bound filter of each scan, as `init_global` built it.
+    pub static FILTERS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    /// The current usage counts.
+    pub fn snapshot() -> ScanUsageSnapshot {
+        USAGE.snapshot()
+    }
+
+    /// Takes the filters recorded since the last call.
+    pub fn take_filters() -> Vec<String> {
+        std::mem::take(&mut *FILTERS.lock())
+    }
+}
+
 // A global runtime for Vortex operations within DuckDB.
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
 /// Process-wide registry, so repeated scans against the same bucket share one client.

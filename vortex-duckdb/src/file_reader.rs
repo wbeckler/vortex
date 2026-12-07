@@ -141,7 +141,8 @@ impl OpenFileReader {
     async fn open(path: String) -> VortexResult<Self> {
         let (fs, fs_path) = resolve_filesystem(&parse_uri_or_path(&path)?)?;
         let source = fs.open_read(&fs_path).await?;
-        let file = open_cached(&SESSION, Some(&path), source, None, &|options| options).await?;
+        let file = open_cached(&SESSION, Some(&path), source, None, &|options| options).await?
+            .with_usage(Arc::clone(&crate::_investigation::USAGE));
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
         Ok(OpenFileReader {
@@ -251,7 +252,8 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
     let builder = ScanBuilder::new(SESSION.clone(), reader)
         .with_projection(global.projection.clone())
         .with_some_filter(filter.filter.clone())
-        .with_selection(filter.row_selection.clone());
+        .with_selection(filter.row_selection.clone())
+        .with_usage(Arc::clone(&crate::_investigation::USAGE));
     let scan = builder.prepare()?;
     let mut splits: Vec<Split> = scan
         .execute(filter.row_range.clone())?
