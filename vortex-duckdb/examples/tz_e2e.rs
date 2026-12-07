@@ -150,6 +150,41 @@ fn queries(sorted: &[i64]) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The measurements of one query over one file.
+struct Run {
+    tz: &'static str,
+    sql: String,
+    result: String,
+    filters: String,
+    times: Vec<f64>,
+    cpu: f64,
+    alloc: u64,
+    splits: u64,
+    pruned: u64,
+    empty: u64,
+    segments: u64,
+    bytes: u64,
+}
+
+impl Run {
+    fn new(tz: &'static str, sql: &str, result: String, filters: String) -> Self {
+        Self {
+            tz,
+            sql: sql.to_string(),
+            result,
+            filters,
+            times: Vec::new(),
+            cpu: 0.0,
+            alloc: 0,
+            splits: 0,
+            pruned: 0,
+            empty: 0,
+            segments: 0,
+            bytes: 0,
+        }
+    }
+}
+
 fn main() -> VortexResult<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).expect("data dir"));
@@ -181,59 +216,72 @@ fn main() -> VortexResult<()> {
         let mut sorted = values.clone();
         sorted.sort_unstable();
         for (qname, sql) in queries(&sorted) {
-            let mut results = Vec::new();
-            for tz in ZONES {
-                let path = file_path(&dir, name, tz);
-                let sql = sql.replace("{f}", &format!("'{}'", path.display()));
-                // Warm up and capture the pushed filter.
+            let sqls: Vec<String> = ZONES
+                .iter()
+                .map(|tz| sql.replace("{f}", &format!("'{}'", file_path(&dir, name, tz).display())))
+                .collect();
+            // Warm up, capture the pushed filter, and drop the zones whose query fails.
+            let mut runs = Vec::new();
+            for (tz, sql) in ZONES.iter().zip(&sqls) {
                 vortex_duckdb::_investigation::take_filters();
-                let first = query_i64(&conn, &sql);
+                let first = query_i64(&conn, sql);
                 let filters = vortex_duckdb::_investigation::take_filters().join(" | ");
-                let result = match first {
-                    Ok(v) => format!("{v:?}"),
+                match first {
+                    Ok(v) => runs.push(Run::new(tz, sql, format!("{v:?}"), filters)),
                     Err(e) => {
                         let msg = e.to_string().replace(['\n', '\t'], " ");
                         println!(
                             "{name}\t{qname}\t{tz}\terror\t\t\t\t\t\t\t\t\t\t{}\t{filters}",
                             &msg[..msg.len().min(300)]
                         );
-                        results.push(None);
-                        continue;
                     }
-                };
-                let mut times = Vec::new();
-                let cpu0 = cpu_seconds();
-                let alloc0 = ALLOCATED.load(std::sync::atomic::Ordering::Relaxed);
-                let usage0 = vortex_duckdb::_investigation::snapshot();
-                for _ in 0..reps {
-                    let start = Instant::now();
-                    query_i64(&conn, &sql)?;
-                    times.push(start.elapsed().as_secs_f64() * 1e3);
                 }
-                let usage = vortex_duckdb::_investigation::snapshot().since(&usage0);
-                let cpu = (cpu_seconds() - cpu0) * 1e3 / reps as f64;
-                let alloc = (ALLOCATED.load(std::sync::atomic::Ordering::Relaxed) - alloc0)
-                    as f64
-                    / 1e6
-                    / reps as f64;
-                times.sort_by(f64::total_cmp);
+            }
+            // Interleave the zones rep by rep, alternating which goes first, so both see the
+            // same machine load.
+            for rep in 0..reps {
+                let n = runs.len();
+                for i in 0..n {
+                    let run = &mut runs[if rep % 2 == 0 { i } else { n - 1 - i }];
+                    let cpu0 = cpu_seconds();
+                    let alloc0 = ALLOCATED.load(std::sync::atomic::Ordering::Relaxed);
+                    let usage0 = vortex_duckdb::_investigation::snapshot();
+                    let start = Instant::now();
+                    query_i64(&conn, &run.sql)?;
+                    run.times.push(start.elapsed().as_secs_f64() * 1e3);
+                    run.cpu += cpu_seconds() - cpu0;
+                    run.alloc += ALLOCATED.load(std::sync::atomic::Ordering::Relaxed) - alloc0;
+                    let usage = vortex_duckdb::_investigation::snapshot().since(&usage0);
+                    run.splits += usage.splits_attempted;
+                    run.pruned += usage.splits_pruned;
+                    run.empty += usage.splits_empty_after_predicate;
+                    run.segments += usage.segments_requested;
+                    run.bytes += usage.bytes_requested;
+                }
+            }
+            for run in &mut runs {
+                run.times.sort_by(f64::total_cmp);
                 let per = |x: u64| x as f64 / reps as f64;
                 println!(
-                    "{name}\t{qname}\t{tz}\tok\t{:.2}\t{:.2}\t{cpu:.1}\t{alloc:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.2}\t{result}\t{filters}",
-                    times[0],
-                    times[times.len() / 2],
-                    per(usage.splits_attempted),
-                    per(usage.splits_pruned),
-                    per(usage.splits_empty_after_predicate),
-                    per(usage.segments_requested),
-                    per(usage.bytes_requested) / 1e6,
+                    "{name}\t{qname}\t{}\tok\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.2}\t{}\t{}",
+                    run.tz,
+                    run.times[0],
+                    run.times[run.times.len() / 2],
+                    run.cpu * 1e3 / reps as f64,
+                    per(run.alloc) / 1e6,
+                    per(run.splits),
+                    per(run.pruned),
+                    per(run.empty),
+                    per(run.segments),
+                    per(run.bytes) / 1e6,
+                    run.result,
+                    run.filters,
                 );
-                results.push(Some(result));
             }
-            if let [Some(a), Some(b)] = results.as_slice()
-                && a != b
+            if let [a, b] = runs.as_slice()
+                && a.result != b.result
             {
-                println!("MISMATCH\t{name}\t{qname}\tutc={a}\tny={b}");
+                println!("MISMATCH\t{name}\t{qname}\tutc={}\tny={}", a.result, b.result);
             }
         }
     }
