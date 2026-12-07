@@ -201,6 +201,14 @@ fn retag(array: &ArrayRef, tz: &str) -> VortexResult<ArrayRef> {
         )?
         .into_array());
     }
+    if let Some(chunked) = array.as_opt::<vortex::array::arrays::Chunked>() {
+        use vortex::array::arrays::chunked::ChunkedArrayExt;
+        let chunks = chunked
+            .iter_chunks()
+            .map(|chunk| retag(chunk, tz))
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Ok(vortex::array::arrays::ChunkedArray::try_new(chunks, dtype)?.into_array());
+    }
     panic!("cannot retag {}", array.encoding_id())
 }
 
@@ -241,11 +249,22 @@ fn variants(
         )?
         .into_array()
     };
+    // Eight chunks, each compressed on its own as the file writer compresses blocks.
+    let chunked = {
+        let n = values.len();
+        let step = n.div_ceil(8);
+        let chunks = (0..n)
+            .step_by(step)
+            .map(|start| compressor.compress(&canonical.slice(start..(start + step).min(n))?, &mut ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        vortex::array::arrays::ChunkedArray::try_new(chunks, tz_dtype("UTC"))?.into_array()
+    };
     Ok(vec![
         ("canonical", canonical),
         ("default", default),
         ("storage", storage_only),
         ("dtp", dtp),
+        ("chunked", chunked),
     ])
 }
 
